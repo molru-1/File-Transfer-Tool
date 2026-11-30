@@ -18,6 +18,7 @@ button{cursor:pointer}
 <h2 id="crumb"></h2>
 <div>
   <button onclick="mk()">새 폴더</button>
+  <button onclick="zipHere()">이 폴더 전체 받기 (ZIP)</button>
   <label>파일 업로드 <input type="file" multiple onchange="up(this.files);this.value=''"></label>
 </div>
 <div id="drop">여기에 파일을 끌어다 놓으세요</div>
@@ -75,10 +76,16 @@ async function load() {
       await api('/f/' + enc(p), { method: 'DELETE' }); load();
     }});
     tr.append(td, el('td', it.d ? '' : size(it.s), { className: 's' }), el('td', null, { className: 's' }));
+    if (it.d) tr.lastChild.append(el('a', 'ZIP 받기', { href: zipUrl(p), download: it.n + '.zip' }), ' ');
     tr.lastChild.append(del);
     list.append(tr);
   }
   if (!items.length) list.append(el('tr')).append(el('td', '(비어 있음)'));
+}
+
+const zipUrl = p => '/zip/' + enc(p) + (key ? '?' + K() : '');
+function zipHere() {
+  el('a', null, { href: zipUrl(cur), download: (cur.split('/').pop() || 'files') + '.zip' }).click();
 }
 
 async function mk() {

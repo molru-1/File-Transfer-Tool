@@ -87,6 +87,10 @@ fn handle(s: TcpStream, c: &Cfg) -> io::Result<()> {
             Some(d) => fs::create_dir_all(d).and_then(|_| send(&mut w, "200 OK", "text/plain", b"ok")),
             None => bad(&mut w),
         },
+        ("GET", f) if f.starts_with("/zip/") => match safe(c.root.as_deref(), &dec(&f[5..])) {
+            Some(d) if d.is_dir() => zip_dir(&mut w, &d),
+            _ => bad(&mut w),
+        },
         (m, f) if f.starts_with("/f/") => match safe(c.root.as_deref(), &dec(&f[3..])) {
             None => bad(&mut w),
             Some(fp) => match m {
@@ -133,6 +137,29 @@ fn ls(w: &mut TcpStream, c: &Cfg, rel: &str) -> io::Result<()> {
 
 fn drives() -> Vec<String> {
     (b'A'..=b'Z').map(|c| format!("{}:", c as char)).filter(|d| Path::new(&format!("{d}\\")).exists()).collect()
+}
+
+/// 폴더를 ZIP으로 바로 스트리밍. 전체 크기를 미리 알 수 없어 chunked 전송:
+/// 중간에 끊기면 마지막 0 청크가 없어서 브라우저가 실패로 처리함 (깨진 ZIP이 완료로 보이지 않음)
+fn zip_dir(w: &mut TcpStream, d: &Path) -> io::Result<()> {
+    w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    let base = d.file_name().map_or("files".into(), |n| n.to_string_lossy().into_owned());
+    let mut bw = io::BufWriter::with_capacity(BUF, Chunked(w));
+    crate::zip::write(d, &base, &mut bw)?;
+    drop(bw.into_inner().map_err(|e| e.into_error())?);
+    w.write_all(b"0\r\n\r\n")
+}
+
+struct Chunked<'a>(&'a mut TcpStream);
+impl Write for Chunked<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if b.is_empty() { return Ok(0); }
+        write!(self.0, "{:x}\r\n", b.len())?;
+        self.0.write_all(b)?;
+        self.0.write_all(b"\r\n")?;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
 }
 
 fn get(w: &mut TcpStream, fp: &Path) -> io::Result<()> {

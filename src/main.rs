@@ -1,6 +1,7 @@
 // LAN 파일 공유: 더블클릭 → GUI. 인자를 주면 창 없이 실행: lanshare <폴더> [포트] [접속키]
 #![cfg_attr(windows, windows_subsystem = "windows")] // Windows에서 검은 콘솔창 숨김
 mod server;
+mod zip;
 
 use eframe::egui;
 use server::Cfg;
