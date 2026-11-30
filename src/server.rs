@@ -26,16 +26,23 @@ pub fn serve(l: TcpListener, cfg: Arc<Cfg>, stop: Arc<AtomicBool>) {
     }
 }
 
-/// 패킷은 보내지 않음: 라우팅 테이블로 LAN IP만 알아냄
-pub fn lan_ip() -> String {
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|s| { s.connect("8.8.8.8:80")?; s.local_addr() })
-        .map_or("127.0.0.1".into(), |a| a.ip().to_string())
+/// 이 PC의 LAN IP 목록. UDP connect는 패킷을 보내지 않고 라우팅 테이블로 출발 IP만 정함.
+/// 인터넷이 없는 내부망에서도 찾도록 사설망 대역도 함께 확인함.
+pub fn lan_ips() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for dst in ["8.8.8.8:80", "192.168.255.255:9", "10.255.255.255:9", "172.31.255.255:9"] {
+        let ip = UdpSocket::bind("0.0.0.0:0").and_then(|s| { s.connect(dst)?; s.local_addr() }).map(|a| a.ip());
+        if let Ok(ip) = ip {
+            if !ip.is_loopback() && !ip.is_unspecified() && !v.contains(&ip.to_string()) { v.push(ip.to_string()); }
+        }
+    }
+    v
 }
 
-pub fn url(port: u16, key: Option<&str>) -> String {
+/// 접속 주소 목록 (찾은 IP마다 하나씩)
+pub fn urls(port: u16, key: Option<&str>) -> Vec<String> {
     let q = key.map_or(String::new(), |k| format!("/?k={}", enc(k)));
-    format!("http://{}:{port}{q}", lan_ip())
+    lan_ips().iter().map(|ip| format!("http://{ip}:{port}{q}")).collect()
 }
 
 fn handle(s: TcpStream, c: &Cfg) -> io::Result<()> {
@@ -242,6 +249,10 @@ mod t {
         assert!(safe(None, "Users").is_none());
         assert!(safe(None, "CC:/x").is_none());
         assert!(safe(None, "C:/../D:").is_none());
+    }
+    #[test]
+    fn ips_never_loopback() {
+        assert!(lan_ips().iter().all(|ip| ip != "127.0.0.1" && ip != "0.0.0.0"));
     }
     #[test]
     fn codec() {

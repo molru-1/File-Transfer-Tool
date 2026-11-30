@@ -17,7 +17,7 @@ fn main() -> eframe::Result {
         let port: u16 = a.get(2).map_or(8080, |s| s.parse().expect("포트 번호가 잘못되었습니다"));
         let key = a.get(3).cloned();
         let l = TcpListener::bind(("0.0.0.0", port)).expect("포트를 열 수 없습니다");
-        println!("공유 폴더: {}\n접속 주소: {}", root.display(), server::url(port, key.as_deref()));
+        println!("공유 폴더: {}\n접속 주소: {}", root.display(), server::urls(port, key.as_deref()).join("  또는  "));
         server::serve(l, Arc::new(Cfg { root: Some(root), key }), Arc::new(AtomicBool::new(false)));
         return Ok(());
     }
@@ -41,7 +41,7 @@ fn korean_font(ctx: &egui::Context) {
     ctx.set_fonts(f);
 }
 
-struct Running { stop: Arc<AtomicBool>, port: u16, url: String }
+struct Running { stop: Arc<AtomicBool>, port: u16, urls: Vec<String> }
 
 struct App {
     folder: String,
@@ -76,7 +76,7 @@ impl App {
         let stop = Arc::new(AtomicBool::new(false));
         let (cfg, s) = (Arc::new(Cfg { root, key: key.clone() }), stop.clone());
         thread::spawn(move || server::serve(l, cfg, s));
-        self.run = Some(Running { stop, port, url: server::url(port, key.as_deref()) });
+        self.run = Some(Running { stop, port, urls: server::urls(port, key.as_deref()) });
     }
 
     fn stop(&mut self) {
@@ -120,12 +120,19 @@ impl eframe::App for App {
             }
             if let Some(r) = &self.run {
                 ui.add_space(10.0);
-                ui.label("다른 PC의 브라우저에서 이 주소를 여세요:");
-                ui.horizontal(|ui| {
-                    ui.monospace(&r.url);
-                    if ui.button("복사").clicked() { ctx.copy_text(r.url.clone()); }
-                    if ui.button("열기").clicked() { open_browser(&r.url); }
-                });
+                if r.urls.is_empty() {
+                    ui.colored_label(egui::Color32::from_rgb(200, 40, 40), "네트워크 주소를 찾지 못했습니다. 랜선이나 와이파이 연결을 확인하세요.");
+                } else {
+                    ui.label("다른 PC의 브라우저에서 아래 주소를 여세요 (안 되면 다음 주소):");
+                }
+                for url in &r.urls {
+                    ui.horizontal(|ui| {
+                        ui.monospace(url);
+                        if ui.button("복사").clicked() { ctx.copy_text(url.clone()); }
+                        if ui.button("열기").clicked() { open_browser(url); }
+                    });
+                }
+                ui.small("접속이 안 되면: 이 PC 방화벽에서 lanshare 허용, 두 PC가 같은 공유기/망인지 확인");
             }
             if !self.err.is_empty() { ui.colored_label(egui::Color32::from_rgb(200, 40, 40), &self.err); }
         });
