@@ -1,19 +1,33 @@
-// HTTP 파일 서버 (의존성 없음). 다른 PC는 브라우저로 접속.
+// 공유 서버: 연결마다 Noise 핸드셰이크 → 요청 하나 처리. 키가 없으면 아무것도 볼 수 없음.
+use crate::net::{self, err, Chan, Tx};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-const UI: &str = include_str!("ui.html");
 const BUF: usize = 1 << 20; // 1MB 복사 버퍼: LAN 대역폭을 채우기에 충분
+pub const DEFAULT_PORT: u16 = 47700;
 
 pub struct Cfg {
     /// None = PC 전체 (Windows: 모든 드라이브)
     pub root: Option<PathBuf>,
-    pub key: Option<String>,
+    pub psk: [u8; 32],
+    /// 다운로드가 한 번 끝나면 진행 중인 전송이 모두 끝난 뒤 프로그램 종료
+    pub auto_quit: bool,
+    /// 키를 가진 사람이 이 PC의 셸을 쓸 수 있게 함
+    pub allow_term: bool,
+}
+
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static QUIT_WHEN_IDLE: AtomicBool = AtomicBool::new(false);
+
+/// 마지막 응답 바이트가 상대에게 전달될 시간을 준 뒤 프로그램 종료
+fn quit() -> ! {
+    thread::sleep(std::time::Duration::from_millis(500));
+    std::process::exit(0)
 }
 
 pub fn serve(l: TcpListener, cfg: Arc<Cfg>, stop: Arc<AtomicBool>) {
@@ -21,7 +35,11 @@ pub fn serve(l: TcpListener, cfg: Arc<Cfg>, stop: Arc<AtomicBool>) {
         if stop.load(Ordering::Relaxed) { break; }
         if let Ok(s) = s {
             let c = cfg.clone();
-            thread::spawn(move || { let _ = handle(s, &c); });
+            ACTIVE.fetch_add(1, Ordering::SeqCst);
+            thread::spawn(move || {
+                if handle(s, &c).unwrap_or(false) && c.auto_quit { QUIT_WHEN_IDLE.store(true, Ordering::SeqCst); }
+                if ACTIVE.fetch_sub(1, Ordering::SeqCst) == 1 && QUIT_WHEN_IDLE.load(Ordering::SeqCst) { quit(); }
+            });
         }
     }
 }
@@ -39,151 +57,166 @@ pub fn lan_ips() -> Vec<String> {
     v
 }
 
-/// 접속 주소 목록 (찾은 IP마다 하나씩)
-pub fn urls(port: u16, key: Option<&str>) -> Vec<String> {
-    let q = key.map_or(String::new(), |k| format!("/?k={}", enc(k)));
-    lan_ips().iter().map(|ip| format!("http://{ip}:{port}{q}")).collect()
+/// WOL용 이 PC의 MAC 주소
+pub fn mac() -> String {
+    mac_address::get_mac_address().ok().flatten().map_or(String::new(), |m| m.to_string())
 }
 
-fn handle(s: TcpStream, c: &Cfg) -> io::Result<()> {
-    let _ = s.set_nodelay(true);
-    let mut w = s.try_clone()?;
-    let mut r = BufReader::with_capacity(64 * 1024, s);
+/// 반환값: 파일/폴더 다운로드를 끝까지 보냈는지
+fn handle(s: TcpStream, c: &Cfg) -> io::Result<bool> {
+    let mut ch = net::accept(s, &c.psk)?;
+    let f = match ch.rx.recv()? {
+        (b'Q', d) => net::unpack(d)?,
+        _ => return Err(err("요청이 없습니다")),
+    };
+    let arg = |i: usize| f.get(i).map_or("", String::as_str);
+    if arg(0) == "TERM" {
+        if !c.allow_term {
+            ch.tx.send(b'X', "이 PC는 원격 터미널을 허용하지 않았습니다".as_bytes())?;
+            return Ok(false);
+        }
+        term(ch, arg(1).parse().unwrap_or(80), arg(2).parse().unwrap_or(24), c)?;
+        return Ok(false);
+    }
+    let mut downloaded = false;
+    if let Err(e) = run(&mut ch, c, &f, &mut downloaded) {
+        let _ = ch.tx.send(b'X', e.to_string().as_bytes());
+        return Ok(false); // 실패하거나 끊긴 다운로드는 완료로 치지 않음
+    }
+    Ok(downloaded)
+}
 
-    // 헤더는 64KB까지만 읽음
-    let (mut line, mut len, mut expect) = (String::new(), 0u64, false);
-    {
-        let mut h = (&mut r).take(64 * 1024);
-        h.read_line(&mut line)?;
-        loop {
-            let mut x = String::new();
-            if h.read_line(&mut x)? == 0 { break; }
-            let x = x.trim_end();
-            if x.is_empty() { break; }
-            if let Some((k, v)) = x.split_once(':') {
-                if k.eq_ignore_ascii_case("content-length") { len = v.trim().parse().unwrap_or(0); }
-                if k.eq_ignore_ascii_case("expect") { expect = true; }
+fn run(ch: &mut Chan, c: &Cfg, f: &[String], downloaded: &mut bool) -> io::Result<()> {
+    let arg = |i: usize| f.get(i).map_or("", String::as_str);
+    let path = || safe(c.root.as_deref(), arg(1)).ok_or_else(|| err("잘못된 경로입니다"));
+    let flag = |b: bool| if b { &b"1"[..] } else { &b""[..] };
+    match arg(0) {
+        "INFO" => ch.tx.blob(&net::pack(&[mac().as_bytes(), flag(c.allow_term), flag(c.auto_quit), flag(c.root.is_none())])),
+        "LS" => {
+            let mut v: Vec<(bool, String, u64)> = if c.root.is_none() && arg(1).trim_matches('/').is_empty() {
+                drives().into_iter().map(|d| (false, d, 0)).collect()
+            } else {
+                fs::read_dir(path()?)?
+                    .flatten()
+                    .filter_map(|e| {
+                        let m = e.metadata().ok()?;
+                        Some((!m.is_dir(), e.file_name().to_string_lossy().into_owned(), m.len()))
+                    })
+                    .collect()
+            };
+            v.sort(); // 폴더 먼저, 이름순
+            let sizes: Vec<String> = v.iter().map(|x| x.2.to_string()).collect();
+            let mut fields: Vec<&[u8]> = Vec::new();
+            for (i, (file, name, _)) in v.iter().enumerate() {
+                fields.extend([name.as_bytes(), flag(!file), sizes[i].as_bytes()]);
             }
+            ch.tx.blob(&net::pack(&fields))
         }
-    }
-    let mut it = line.split_whitespace();
-    let (method, target) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
-    let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let (mut p, mut k) = (String::new(), String::new());
-    for kv in query.split('&') {
-        match kv.split_once('=') {
-            Some(("p", v)) => p = dec(v),
-            Some(("k", v)) => k = dec(v),
-            _ => {}
+        "GET" => {
+            let p = path()?;
+            let file = File::open(&p)?;
+            let m = file.metadata()?;
+            if !m.is_file() { return Err(err("파일이 아닙니다")); }
+            ch.tx.send(b'S', &m.len().to_le_bytes())?;
+            pump(file, &mut ch.tx)?;
+            ch.tx.ok()?;
+            *downloaded = true;
+            Ok(())
         }
+        "ZIP" => {
+            let p = path()?;
+            if !p.is_dir() { return Err(err("폴더가 아닙니다")); }
+            let base = p.file_name().map_or("files".into(), |n| n.to_string_lossy().into_owned());
+            // ZIP 헤더 같은 작은 쓰기를 모아 꽉 찬 프레임으로 보냄
+            let mut bw = BufWriter::with_capacity(net::DATA_MAX, &mut ch.tx);
+            crate::zip::write(&p, &base, &mut bw)?;
+            bw.into_inner().map_err(|e| e.into_error())?;
+            ch.tx.ok()?;
+            *downloaded = true;
+            Ok(())
+        }
+        "PUT" => put(ch, &path()?),
+        "MKDIR" => { fs::create_dir_all(path()?)?; ch.tx.ok() }
+        "DEL" => {
+            let p = path()?;
+            // 공유 루트와 드라이브 루트(C:\ 등)는 삭제 금지
+            if Some(&p) == c.root.as_ref() || p.parent().is_none() { return Err(err("이 폴더는 삭제할 수 없습니다")); }
+            if p.is_dir() { fs::remove_dir_all(&p)? } else { fs::remove_file(&p)? }
+            ch.tx.ok()
+        }
+        "QUIT" => { ch.tx.ok()?; ch.tx.close(); quit() }
+        _ => Err(err("알 수 없는 명령입니다")),
     }
-    let authed = c.key.as_deref().map_or(true, |key| key == k);
-
-    let res = match (method, path) {
-        ("GET", "/") => send(&mut w, "200 OK", "text/html; charset=utf-8", UI.as_bytes()),
-        _ if !authed => send(&mut w, "403 Forbidden", "text/plain; charset=utf-8", "접속 키가 필요합니다".as_bytes()),
-        ("GET", "/api/ls") => ls(&mut w, c, &p),
-        ("POST", "/api/mkdir") => match safe(c.root.as_deref(), &p) {
-            Some(d) => fs::create_dir_all(d).and_then(|_| send(&mut w, "200 OK", "text/plain", b"ok")),
-            None => bad(&mut w),
-        },
-        ("GET", f) if f.starts_with("/zip/") => match safe(c.root.as_deref(), &dec(&f[5..])) {
-            Some(d) if d.is_dir() => zip_dir(&mut w, &d),
-            _ => bad(&mut w),
-        },
-        (m, f) if f.starts_with("/f/") => match safe(c.root.as_deref(), &dec(&f[3..])) {
-            None => bad(&mut w),
-            Some(fp) => match m {
-                "GET" => get(&mut w, &fp),
-                "PUT" => {
-                    if expect { w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?; }
-                    put(&mut r, &fp, len).and_then(|_| send(&mut w, "200 OK", "text/plain", b"ok"))
-                }
-                // 공유 루트와 드라이브 루트(C:\ 등)는 삭제 금지
-                "DELETE" if Some(&fp) != c.root.as_ref() && fp.parent().is_some() => {
-                    if fp.is_dir() { fs::remove_dir_all(&fp) } else { fs::remove_file(&fp) }
-                        .and_then(|_| send(&mut w, "200 OK", "text/plain", b"ok"))
-                }
-                _ => bad(&mut w),
-            },
-        },
-        _ => send(&mut w, "404 Not Found", "text/plain", b"not found"),
-    };
-    if let Err(e) = res {
-        let _ = send(&mut w, "500 Internal Server Error", "text/plain; charset=utf-8", e.to_string().as_bytes());
-    }
-    Ok(())
-}
-
-fn ls(w: &mut TcpStream, c: &Cfg, rel: &str) -> io::Result<()> {
-    let mut v: Vec<(bool, String, u64)> = if c.root.is_none() && rel.trim_matches('/').is_empty() {
-        drives().into_iter().map(|d| (false, d, 0)).collect()
-    } else {
-        let Some(dir) = safe(c.root.as_deref(), rel) else { return bad(w) };
-        fs::read_dir(dir)?
-            .flatten()
-            .filter_map(|e| {
-                let m = e.metadata().ok()?;
-                Some((!m.is_dir(), e.file_name().to_string_lossy().into_owned(), m.len()))
-            })
-            .collect()
-    };
-    v.sort(); // 폴더 먼저, 이름순
-    let items: Vec<String> = v.iter()
-        .map(|(f, n, s)| format!("{{\"n\":\"{}\",\"d\":{},\"s\":{}}}", json(n), !f, s))
-        .collect();
-    send(w, "200 OK", "application/json", format!("[{}]", items.join(",")).as_bytes())
-}
-
-fn drives() -> Vec<String> {
-    (b'A'..=b'Z').map(|c| format!("{}:", c as char)).filter(|d| Path::new(&format!("{d}\\")).exists()).collect()
-}
-
-/// 폴더를 ZIP으로 바로 스트리밍. 전체 크기를 미리 알 수 없어 chunked 전송:
-/// 중간에 끊기면 마지막 0 청크가 없어서 브라우저가 실패로 처리함 (깨진 ZIP이 완료로 보이지 않음)
-fn zip_dir(w: &mut TcpStream, d: &Path) -> io::Result<()> {
-    w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
-    let base = d.file_name().map_or("files".into(), |n| n.to_string_lossy().into_owned());
-    let mut bw = io::BufWriter::with_capacity(BUF, Chunked(w));
-    crate::zip::write(d, &base, &mut bw)?;
-    drop(bw.into_inner().map_err(|e| e.into_error())?);
-    w.write_all(b"0\r\n\r\n")
-}
-
-struct Chunked<'a>(&'a mut TcpStream);
-impl Write for Chunked<'_> {
-    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        if b.is_empty() { return Ok(0); }
-        write!(self.0, "{:x}\r\n", b.len())?;
-        self.0.write_all(b)?;
-        self.0.write_all(b"\r\n")?;
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> io::Result<()> { self.0.flush() }
-}
-
-fn get(w: &mut TcpStream, fp: &Path) -> io::Result<()> {
-    if !fp.is_file() { return send(w, "404 Not Found", "text/plain", b"not found"); }
-    let f = File::open(fp)?;
-    let n = f.metadata()?.len();
-    write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n")?;
-    pump(f, w).map(|_| ())
 }
 
 // .part 에 먼저 쓰고 다 받은 뒤 rename: 전송이 끊겨도 기존 파일이 깨지지 않음
-fn put(r: &mut impl Read, fp: &Path, len: u64) -> io::Result<()> {
+fn put(ch: &mut Chan, fp: &Path) -> io::Result<()> {
     if let Some(d) = fp.parent() { fs::create_dir_all(d)?; }
     let mut tmp = fp.as_os_str().to_owned();
     tmp.push(".part");
-    let got = pump(r.take(len), &mut File::create(&tmp)?);
-    match got {
-        Ok(n) if n == len => fs::rename(&tmp, fp),
-        Ok(_) => { let _ = fs::remove_file(&tmp); Err(io::Error::new(io::ErrorKind::UnexpectedEof, "전송이 중간에 끊겼습니다")) }
+    let mut f = BufWriter::with_capacity(BUF, File::create(&tmp)?);
+    ch.tx.ok()?; // 받을 준비 됨
+    let res = loop {
+        match ch.rx.recv() {
+            Ok((b'D', d)) => if let Err(e) = f.write_all(d) { break Err(e) },
+            Ok((b'E', _)) => break f.flush(),
+            Ok(_) => break Err(err("잘못된 데이터")),
+            Err(e) => break Err(err(format!("전송이 중간에 끊겼습니다: {e}"))),
+        }
+    };
+    drop(f);
+    match res {
+        Ok(()) => { fs::rename(&tmp, fp)?; ch.tx.ok() }
         Err(e) => { let _ = fs::remove_file(&tmp); Err(e) }
     }
 }
 
-fn pump(mut r: impl Read, w: &mut impl Write) -> io::Result<u64> {
+fn term(ch: Chan, cols: u16, rows: u16, c: &Cfg) -> io::Result<()> {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    let size = |cols: u16, rows: u16| PtySize { rows: rows.max(2), cols: cols.max(2), pixel_width: 0, pixel_height: 0 };
+    let pair = native_pty_system().openpty(size(cols, rows)).map_err(err)?;
+    let mut cmd = CommandBuilder::new_default_prog();
+    cmd.env("TERM", "xterm-256color");
+    if let Some(r) = c.root.as_ref().filter(|r| r.is_dir()) { cmd.cwd(r); }
+    let mut child = pair.slave.spawn_command(cmd).map_err(err)?;
+    drop(pair.slave);
+    let mut reader = pair.master.try_clone_reader().map_err(err)?;
+    let mut writer = pair.master.take_writer().map_err(err)?;
+    let Chan { mut tx, mut rx } = ch;
+    tx.ok()?;
+    let tx = Arc::new(Mutex::new(tx));
+    let t1 = tx.clone();
+    thread::spawn(move || {
+        let mut buf = vec![0u8; 32 * 1024];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 || t1.lock().unwrap().data(&buf[..n]).is_err() { break; }
+        }
+    });
+    let mut killer = child.clone_killer();
+    let t2 = tx.clone();
+    // Windows ConPTY는 셸이 끝나도 출력 읽기가 안 끝나서, 프로세스 종료를 따로 감시함
+    thread::spawn(move || {
+        let _ = child.wait();
+        let mut t = t2.lock().unwrap();
+        let _ = t.ok();
+        t.close();
+    });
+    loop {
+        match rx.recv() {
+            Ok((b'D', d)) => if writer.write_all(d).is_err() { break },
+            Ok((b'R', d)) if d.len() == 4 => {
+                let _ = pair.master.resize(size(u16::from_le_bytes([d[0], d[1]]), u16::from_le_bytes([d[2], d[3]])));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = killer.kill();
+    tx.lock().unwrap().close();
+    Ok(())
+}
+
+fn pump(mut r: impl Read, w: &mut Tx) -> io::Result<u64> {
     let mut buf = vec![0u8; BUF];
     let mut n = 0;
     loop {
@@ -196,13 +229,8 @@ fn pump(mut r: impl Read, w: &mut impl Write) -> io::Result<u64> {
     }
 }
 
-fn send(w: &mut TcpStream, st: &str, ct: &str, body: &[u8]) -> io::Result<()> {
-    write!(w, "HTTP/1.1 {st}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
-    w.write_all(body)
-}
-
-fn bad(w: &mut TcpStream) -> io::Result<()> {
-    send(w, "400 Bad Request", "text/plain", b"bad path")
+fn drives() -> Vec<String> {
+    (b'A'..=b'Z').map(|c| format!("{}:", c as char)).filter(|d| Path::new(&format!("{d}\\")).exists()).collect()
 }
 
 /// 공유 범위 밖으로 나가는 경로(.., 드라이브 문자, 역슬래시)를 거부.
@@ -223,37 +251,6 @@ fn safe(root: Option<&Path>, rel: &str) -> Option<PathBuf> {
         p.push(part);
     }
     Some(p)
-}
-
-fn dec(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut o = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' {
-            if let Some(v) = b.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                o.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        o.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&o).into_owned()
-}
-
-fn enc(s: &str) -> String {
-    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-fn json(s: &str) -> String {
-    s.chars().map(|c| match c {
-        '"' => "\\\"".into(),
-        '\\' => "\\\\".into(),
-        c if (c as u32) < 0x20 => format!("\\u{:04x}", c as u32),
-        c => c.to_string(),
-    }).collect()
 }
 
 #[cfg(test)]
@@ -280,12 +277,5 @@ mod t {
     #[test]
     fn ips_never_loopback() {
         assert!(lan_ips().iter().all(|ip| ip != "127.0.0.1" && ip != "0.0.0.0"));
-    }
-    #[test]
-    fn codec() {
-        assert_eq!(dec("%ED%95%9C%EA%B8%80%20a.txt"), "한글 a.txt");
-        assert_eq!(dec("100%"), "100%");
-        assert_eq!(dec(&enc("키 &=?")), "키 &=?");
-        assert_eq!(json("a\"b\\\n"), "a\\\"b\\\\\\u000a");
     }
 }
